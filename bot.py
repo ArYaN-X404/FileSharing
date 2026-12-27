@@ -6,8 +6,11 @@ if hasattr(sys.stdout, "reconfigure"):
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
+import asyncio
 from aiohttp import web
 from plugins import web_server
+from plugins.route import set_active_bot_client
+from database.dm_deletions import init_deletion_table, get_due_deletions, mark_deletion_status
 
 import pyromod.listen
 from pyrogram import Client
@@ -55,6 +58,7 @@ class Bot(Client):
         )
         self.LOGGER = LOGGER
         self.web_runner = None
+        self._auto_delete_task = None
 
     async def start(self):
         await super().start()
@@ -103,6 +107,12 @@ class Bot(Client):
         print(f"[CDS BOT READY] Waiting for /start requests from web users...", flush=True)
         print(f"{'#'*60}\n", flush=True)
         
+        # Register live Pyrogram client for /internal/* DM offload routes
+        set_active_bot_client(self)
+        init_deletion_table()
+        self._auto_delete_task = asyncio.create_task(self._persistent_auto_delete_worker())
+        print("[CDS BOT INIT] Persistent 6h DM auto-delete worker: ACTIVE", flush=True)
+
         # web-response: Bind primary PORT (default 8080)
         try:
             app = web.AppRunner(await web_server())
@@ -123,7 +133,31 @@ class Bot(Client):
         except Exception as e_web:
             print(f"[CDS BOT INIT] Web response server notice: {e_web}", flush=True)
 
+    async def _persistent_auto_delete_worker(self):
+        """Checks SQLite every 30s and deletes expired protected DM copies (survives restarts)."""
+        while True:
+            try:
+                due = get_due_deletions()
+                for row_id, chat_id, msg_id in due:
+                    try:
+                        await self.delete_messages(chat_id=chat_id, message_ids=[msg_id])
+                        mark_deletion_status(row_id, "deleted")
+                    except Exception as e_del:
+                        err_name = type(e_del).__name__
+                        # Message already removed or user blocked bot -> mark closed so it won't loop forever
+                        if err_name in ("MessageIdInvalid", "PeerIdInvalid", "UserIsBlocked", "InputUserDeactivated"):
+                            mark_deletion_status(row_id, "gone")
+                        else:
+                            self.LOGGER(__name__).warning("Auto-delete retry later (%s:%s): %s", chat_id, msg_id, e_del)
+            except asyncio.CancelledError:
+                break
+            except Exception as loop_err:
+                self.LOGGER(__name__).warning("Auto-delete worker notice: %s", loop_err)
+            await asyncio.sleep(30)
+
     async def stop(self, *args):
+        if getattr(self, "_auto_delete_task", None):
+            self._auto_delete_task.cancel()
         if hasattr(self, "web_runner") and self.web_runner:
             try:
                 await self.web_runner.cleanup()

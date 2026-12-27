@@ -23,6 +23,8 @@ if FORCE_SUB_CHANNEL:
 
 # Auto Delete settings
 AUTO_DELETE_TIME = int(os.environ.get("AUTO_DELETE_TIME", "0"))
+DM_VIDEO_TTL_SECONDS = int(os.environ.get("AUTO_DELETE_TIME", "21600") or "21600")
+INTERNAL_API_SECRET = os.environ.get("INTERNAL_API_SECRET", "").strip()
 AUTO_DEL_SUCCESS_MSG = os.environ.get("AUTO_DEL_SUCCESS_MSG", "File will be deleted soon")
 DISABLE_CHANNEL_BUTTON = os.environ.get("DISABLE_CHANNEL_BUTTON", "False").lower() == "true"
 BOT_STATS_TEXT = os.environ.get("BOT_STATS_TEXT", "<b>BOT UPTIME</b>\n{uptime}")

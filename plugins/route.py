@@ -14,8 +14,38 @@ AUTH_SESSIONS = {}
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, x-internal-secret",
 }
+
+# Active Pyrogram Bot client reference injected by bot.py on startup
+_ACTIVE_BOT_CLIENT = None
+
+
+def set_active_bot_client(client):
+    global _ACTIVE_BOT_CLIENT
+    _ACTIVE_BOT_CLIENT = client
+
+
+def _verify_internal_secret(request):
+    from config import INTERNAL_API_SECRET
+    expected = (INTERNAL_API_SECRET or "").strip()
+    if not expected:
+        return False, web.json_response(
+            {"error": "INTERNAL_API_SECRET is not configured on File-Sharing-Bot"},
+            status=503,
+            headers=CORS_HEADERS,
+        )
+    provided = (
+        request.headers.get("x-internal-secret")
+        or request.headers.get("Authorization", "").replace("Bearer ", "")
+    ).strip()
+    if not hmac.compare_digest(provided, expected):
+        return False, web.json_response(
+            {"error": "Unauthorized: invalid x-internal-secret"},
+            status=401,
+            headers=CORS_HEADERS,
+        )
+    return True, None
 
 def clean_expired_sessions():
     now = int(time.time())
@@ -205,4 +235,168 @@ async def verify_payment_handler(request):
             "success": False,
             "error": "Payment signature verification failed"
         }, status=400, headers=CORS_HEADERS)
+
+
+# ── INTERNAL CLIENT-OFFLOAD ENDPOINTS (Protected by x-internal-secret) ──
+@routes.get("/internal/bot-chat-status")
+async def internal_bot_chat_status(request):
+    ok, err_resp = _verify_internal_secret(request)
+    if not ok:
+        return err_resp
+
+    raw_user_id = request.query.get("user_id", "").strip()
+    if not raw_user_id.isdigit():
+        return web.json_response(
+            {"error": "Valid numeric user_id query param is required"},
+            status=400,
+            headers=CORS_HEADERS,
+        )
+    user_id = int(raw_user_id)
+    client = _ACTIVE_BOT_CLIENT
+    if client is None:
+        return web.json_response(
+            {"error": "Bot client is still starting up"},
+            status=503,
+            headers=CORS_HEADERS,
+        )
+
+    bot_username = getattr(client, "username", "") or ""
+    start_url = f"https://t.me/{bot_username}?start=ready" if bot_username else ""
+
+    try:
+        from pyrogram.enums import ChatAction
+        await client.send_chat_action(chat_id=user_id, action=ChatAction.TYPING)
+        return web.json_response(
+            {
+                "ready": True,
+                "user_id": user_id,
+                "bot_username": bot_username,
+                "start_url": start_url,
+            },
+            headers=CORS_HEADERS,
+        )
+    except Exception as e:
+        return web.json_response(
+            {
+                "ready": False,
+                "user_id": user_id,
+                "bot_username": bot_username,
+                "start_url": start_url,
+                "reason": type(e).__name__,
+            },
+            headers=CORS_HEADERS,
+        )
+
+
+@routes.post("/internal/copy-to-dm")
+async def internal_copy_to_dm(request):
+    ok, err_resp = _verify_internal_secret(request)
+    if not ok:
+        return err_resp
+
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid JSON body"}, status=400, headers=CORS_HEADERS)
+
+    try:
+        user_id = int(data.get("user_id", 0))
+        message_id = int(data.get("message_id", 0))
+    except (TypeError, ValueError):
+        return web.json_response(
+            {"error": "Numeric user_id and message_id are required"},
+            status=400,
+            headers=CORS_HEADERS,
+        )
+
+    if user_id <= 0 or message_id <= 0:
+        return web.json_response(
+            {"error": "Positive user_id and message_id are required"},
+            status=400,
+            headers=CORS_HEADERS,
+        )
+
+    client = _ACTIVE_BOT_CLIENT
+    if client is None:
+        return web.json_response(
+            {"error": "Bot client is still starting up"},
+            status=503,
+            headers=CORS_HEADERS,
+        )
+
+    from config import CHANNEL_ID, DM_VIDEO_TTL_SECONDS
+    from database.dm_deletions import get_active_dm_copy, schedule_dm_deletion
+
+    ttl_seconds = max(300, min(86400, int(data.get("ttl_seconds") or DM_VIDEO_TTL_SECONDS or 21600)))
+    bot_username = getattr(client, "username", "") or ""
+    start_url = f"https://t.me/{bot_username}?start=ready" if bot_username else ""
+
+    # Reuse existing unexpired DM copy (eliminates redundant copies & FloodWait risk!)
+    existing = get_active_dm_copy(user_id, message_id, min_remaining_seconds=300)
+    if existing:
+        dm_msg_id, delete_at = existing
+        return web.json_response(
+            {
+                "success": True,
+                "dm_message_id": dm_msg_id,
+                "bot_username": bot_username,
+                "expires_at": int(delete_at),
+                "protected": True,
+                "reused": True,
+            },
+            headers=CORS_HEADERS,
+        )
+
+    try:
+        # Always enforce protect_content=True (blocks forwarding, saving, & Android screenshots in Telegram)
+        copied = await client.copy_message(
+            chat_id=user_id,
+            from_chat_id=CHANNEL_ID,
+            message_id=message_id,
+            protect_content=True,
+        )
+        delete_at = schedule_dm_deletion(
+            chat_id=user_id,
+            message_id=copied.id,
+            ttl_seconds=ttl_seconds,
+            lecture_msg_id=message_id,
+        )
+        return web.json_response(
+            {
+                "success": True,
+                "dm_message_id": int(copied.id),
+                "bot_username": bot_username,
+                "expires_at": int(delete_at),
+                "protected": True,
+                "reused": False,
+            },
+            headers=CORS_HEADERS,
+        )
+    except Exception as e:
+        err_name = type(e).__name__
+        # FloodWait retry guidance
+        retry_after = getattr(e, "value", None)
+        if err_name == "FloodWait" and retry_after:
+            return web.json_response(
+                {"error": "rate_limited", "retry_after": int(retry_after)},
+                status=429,
+                headers=CORS_HEADERS,
+            )
+        # User hasn't started or blocked the transfer bot
+        if err_name in ("PeerIdInvalid", "UserIsBlocked", "InputUserDeactivated"):
+            return web.json_response(
+                {
+                    "error": "bot_chat_required",
+                    "reason": err_name,
+                    "start_url": start_url,
+                    "bot_username": bot_username,
+                },
+                status=403,
+                headers=CORS_HEADERS,
+            )
+        return web.json_response(
+            {"error": err_name, "details": str(e)},
+            status=500,
+            headers=CORS_HEADERS,
+        )
 

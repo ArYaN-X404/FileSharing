@@ -331,6 +331,8 @@ async def internal_copy_to_dm(request):
     bot_username = getattr(client, "username", "") or ""
     start_url = f"https://t.me/{bot_username}?start=ready" if bot_username else ""
 
+    match_tag = f"#EV-{message_id}"
+
     # Reuse existing unexpired DM copy (eliminates redundant copies & FloodWait risk!)
     existing = get_active_dm_copy(user_id, message_id, min_remaining_seconds=300)
     if existing:
@@ -339,6 +341,8 @@ async def internal_copy_to_dm(request):
             {
                 "success": True,
                 "dm_message_id": dm_msg_id,
+                "lecture_msg_id": message_id,
+                "match_tag": match_tag,
                 "bot_username": bot_username,
                 "expires_at": int(delete_at),
                 "protected": True,
@@ -349,12 +353,17 @@ async def internal_copy_to_dm(request):
 
     try:
         # Always enforce protect_content=True (blocks forwarding, saving, & Android screenshots in Telegram)
+        # Include match_tag in caption so the user's own MTProto client finds its OWN local DM message ID
+        # (Telegram private 1:1 DM message IDs differ between the bot's inbox and the user's inbox!).
         copied = await client.copy_message(
             chat_id=user_id,
             from_chat_id=CHANNEL_ID,
             message_id=message_id,
+            caption=f"🎬 EduVault Lecture · {match_tag}",
             protect_content=True,
         )
+        media_obj = getattr(copied, "video", None) or getattr(copied, "document", None)
+        file_size = int(getattr(media_obj, "file_size", 0) or 0)
         delete_at = schedule_dm_deletion(
             chat_id=user_id,
             message_id=copied.id,
@@ -365,6 +374,9 @@ async def internal_copy_to_dm(request):
             {
                 "success": True,
                 "dm_message_id": int(copied.id),
+                "lecture_msg_id": message_id,
+                "match_tag": match_tag,
+                "file_size": file_size,
                 "bot_username": bot_username,
                 "expires_at": int(delete_at),
                 "protected": True,
